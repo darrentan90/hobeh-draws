@@ -600,12 +600,38 @@ def publish() -> bool:
     if os.environ.get("HOBEH_PUBLISH") != "1":
         print("HOBEH_PUBLISH is not set — written locally, not pushed")
         return True
+    urgent = brings_new_draw()
     result = subprocess.run(["bash", str(HERE / "publish.sh")], check=False)
     if result.returncode != 0:
         print(f"publish.sh failed with {result.returncode} — will retry on the next change")
         return False
-    notify_phones()
+    notify_phones(urgent)
     return True
+
+
+def brings_new_draw() -> bool:
+    """
+    Does the file about to be committed carry a draw the last commit did not?
+
+    Decides the push's priority (see `notify_phones`). Compared with HEAD, the
+    last thing phones could have fetched, rather than with what this run
+    started from: a run that publishes the numbers and then the prize table
+    makes two commits, and only the first brings a new draw.
+    """
+    import subprocess
+
+    try:
+        before = json.loads(subprocess.run(
+            ["git", "show", "HEAD:latest.json"], cwd=HERE,
+            capture_output=True, text=True, check=True,
+        ).stdout)
+    except Exception:  # noqa: BLE001 - no history to compare with: assume new
+        return True
+    after = read_latest()
+    return any(
+        newest_draw_no(after.get(key, [])) > newest_draw_no(before.get(key, []))
+        for key in ("fourD", "toto")
+    )
 
 
 # ─── the push ────────────────────────────────────────────────────────────────
@@ -626,14 +652,32 @@ def publish() -> bool:
 # file instead. Topic messaging needs no list of devices, so nothing about
 # anyone is stored here or anywhere else.
 
+#
+# HIGH ONLY WHEN THERE IS SOMETHING TO SAY
+# ----------------------------------------
+# Android watches what an app does with its high-priority messages, and an app
+# whose high-priority messages mostly end without a notification is quietly
+# demoted: its messages are then delivered as normal priority, which Doze
+# holds until the phone's next maintenance window or until the app is opened.
+# Every TOTO draw used to send three high-priority pushes (the numbers, then
+# the prize table, then its last rows), and only the first ever announces
+# anything, so two in three were "wasted" and phones began getting the result
+# late or only on opening the app. Now only a publish that carries a new
+# draw's numbers is HIGH; prize tables, jackpot estimates and other touch-ups
+# go NORMAL. They are still delivered, just not by waking an idle phone, and
+# nothing is ever announced for them anyway.
+
 FCM_TOPIC = "draws"  # the app's push.ts subscribes to the same name
 FCM_TTL = "21600s"   # a draw is old news after six hours; drop it, don't queue it
 
 
-def notify_phones() -> None:
+def notify_phones(urgent: bool = True) -> None:
     """
     Push "a draw is out" to every phone. Best effort: the phones still look by
     themselves on their own schedule, so a failure here is logged, not fatal.
+
+    `urgent` is whether this publish brings a new draw: HIGH priority if so,
+    NORMAL otherwise (see above).
 
     Needs FCM_SERVICE_ACCOUNT, the Firebase service-account JSON, as a
     repository secret. Without it this is a no-op.
@@ -663,13 +707,13 @@ def notify_phones() -> None:
                 "message": {
                     "topic": FCM_TOPIC,
                     "data": {"kind": "draws", "commit": commit},
-                    "android": {"priority": "HIGH", "ttl": FCM_TTL},
+                    "android": {"priority": "HIGH" if urgent else "NORMAL", "ttl": FCM_TTL},
                 }
             },
             timeout=20,
         )
         if response.ok:
-            print(f"phones pushed for {commit[:7]}")
+            print(f"phones pushed for {commit[:7]} ({'high' if urgent else 'normal'} priority)")
         else:
             print(f"push failed: HTTP {response.status_code} {response.text[:300]}")
     except Exception as exc:  # noqa: BLE001 - the publish itself has succeeded
